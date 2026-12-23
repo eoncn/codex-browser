@@ -1,0 +1,9 @@
+node_modules/
+profile-*/
+output-*/
+backup/
+.playwright-mcp/
+*.log
+.DS_Store
+.env
+.env.*
