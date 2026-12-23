@@ -14,6 +14,7 @@
     "@modelcontextprotocol/sdk": "1.32.3",
     "@playwright/mcp": "0.0.88",
     "playwright": "1.67.0-alpha-2026-12-17",
+    "quickjs-emscripten": "0.32.0",
     "zod": "4.6.7"
   }
 }

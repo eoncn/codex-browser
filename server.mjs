@@ -9,6 +9,7 @@ import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js'
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { CallToolRequestSchema, ListToolsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
+import { TabState, readSchema, jsSchema } from './dom.mjs';
 
 process.umask(0o077);
 const home = process.env.CODEX_BROWSER_HOME || join(homedir(), '.local', 'share', 'codex-browser');
@@ -37,6 +38,28 @@ await client.connect(front);
 const native = (await client.listTools()).tools.filter(t => !t.name.includes('unsafe'));
 const call = (name, args) => client.callTool({ name, arguments: args });
 const result = data => ({ content: [{ type: 'text', text: JSON.stringify(data) }] });
+
+const states = new WeakMap();
+async function currentTab() {
+  // Playwright MCP tracks its selected tab separately from the OS foreground window.
+  const before = context?.pages() ?? [];
+  const reply = await call('browser_tabs', { action: 'list' });
+  if (reply.isError) throw Error(reply.content[0].text);
+  const tabs = context.pages();
+  const lines = reply.content[0].text.split('\n').filter(line => line.startsWith('- '));
+  const selected = lines.flatMap((line, i) => line.startsWith('- ' + i + ': (current) ') ? [i] : []);
+  if (selected.length !== 1 || tabs.length !== lines.length ||
+      (before.length && (before.length !== tabs.length || before.some((p, i) => p !== tabs[i])))) {
+    throw Error('Tab list changed or is ambiguous. Select a tab with browser_tabs and retry.');
+  }
+  const page = tabs[selected[0]];
+  let state = states.get(page);
+  if (!state || state.stale) {
+    state = new TabState(page);
+    states.set(page, state);
+  }
+  return state;
+}
 
 const pages = z.object({
   urls: z.array(z.url({ protocol: /^https?$/ })).min(1).max(12),
@@ -75,14 +98,14 @@ const steps = z.object({
   steps: z.array(z.object({
     tool: z.enum(['browser_navigate', 'browser_tabs', 'browser_click', 'browser_type',
       'browser_fill_form', 'browser_press_key', 'browser_select_option', 'browser_hover',
-      'browser_wait_for', 'browser_find', 'browser_snapshot', 'browser_navigate_back']),
+      'browser_wait_for', 'browser_find', 'browser_snapshot', 'browser_navigate_back', 'browser_read']),
     args: z.record(z.string(), z.unknown()).describe('Arguments of that Playwright MCP tool.'),
   })).min(1).max(12),
 });
 async function sequence({ steps }) {
   let response;
   for (const [i, step] of steps.entries()) {
-    response = await call(step.tool, step.args);
+    response = await dispatch({ name: step.tool, arguments: step.args });
     if (response.isError) {
       response.content.unshift({ type: 'text', text: 'Stopped at step ' + (i + 1) + '. Earlier steps ran.' });
       break;
@@ -92,6 +115,10 @@ async function sequence({ steps }) {
 }
 
 const extra = [
+  { name: 'browser_read', schema: readSchema, run: async args => result(await (await currentTab()).read(args)),
+    description: 'Read a unique region of the selected tab as visible text or ARIA. Returns full content, changed lines or unchanged. Use diff:false to refresh. Prefer over screenshots for content.' },
+  { name: 'browser_js', schema: jsSchema, run: async args => result(await (await currentTab()).execute(args)),
+    description: 'Persistent per-tab JS for repeated DOM actions. Sync only, no Node or window. role(role,name), label(name), text(value), css(selector) support click(), fill(value), press(key), wait(), text(), snapshot(), count(). Last expression returned. Up to 12 operations. Inspect failures before retrying.' },
   { name: 'browser_open_many', schema: pages, run: openMany,
     description: 'Prefer for multiple independent HTTP(S) pages. Opens new tabs concurrently in this browser and returns ordered brief results. Use browser_tabs to list/select afterwards.' },
   { name: 'browser_steps', schema: steps, run: sequence,
@@ -107,7 +134,11 @@ async function dispatch({ name, arguments: args }) {
   if (tool) {
     const parsed = tool.schema.safeParse(args);
     if (!parsed.success) return { ...result(parsed.error.issues), isError: true };
-    return tool.run(parsed.data);
+    try {
+      return await tool.run(parsed.data);
+    } catch (e) {
+      return { ...result({ error: e.message.slice(0, 1000) }), isError: true };
+    }
   }
   if (!native.some(t => t.name === name)) throw Error('Unknown browser tool');
   const reply = await call(name, args);
